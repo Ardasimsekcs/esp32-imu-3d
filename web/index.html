@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <title>IMU 3D</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #1e1e24; font-family: sans-serif; color: #eee; }
+    #panel {
+      position: absolute; top: 12px; left: 12px;
+      background: rgba(0, 0, 0, 0.55); padding: 12px 16px; border-radius: 8px;
+    }
+    button { font-size: 15px; padding: 6px 14px; cursor: pointer; }
+    #durum { margin: 8px 0; }
+    #acilar { font-family: monospace; font-size: 14px; white-space: pre; }
+  </style>
+
+  <!-- three.js'i internetten yükle (import map) -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="panel">
+    <button id="baglanBtn">Bağlan</button>
+    <div id="durum">Bağlı değil</div>
+    <div id="acilar">Roll:  -
+Pitch: -
+Yaw:   -</div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { MMDLoader }  from 'three/addons/loaders/MMDLoader.js';
+
+    // =============================================================
+    // AYARLAR
+    // =============================================================
+
+    // ESP32 kodundakiyle AYNI olmalı (küçük harf)
+    const SERVIS_UUID        = 'cec3a8f0-e026-4e4b-afbb-00897031988b';
+    const KARAKTERISTIK_UUID = '627e368f-edbf-4189-b948-be65d29602f4';
+
+    // ---- EKSEN EŞLEME ----
+    // Ekrandaki her dönüş eksenine hangi sensör açısı gitsin?
+    //   aci:    'roll' | 'pitch' | 'yaw'
+    //   isaret:  1 ya da -1  (ters dönüyorsa değiştir)
+    //
+    //   ekranX: sağ-sol ekseni  → öne/arkaya eğilme (ön kenar aşağı/yukarı)
+    //   ekranY: dikey eksen     → masada kendi etrafında dönme
+    //   ekranZ: sana doğru eksen → sağa/sola yatma
+    const ESLEME = {
+      ekranX: { aci: 'roll',  isaret: -1 },
+      ekranY: { aci: 'yaw',   isaret:  1 },
+      ekranZ: { aci: 'pitch', isaret: -1 },
+    };
+
+    // Kendi modelini kullanmak için dosya yolunu yaz:
+    //   'model.glb'        → Blender'dan dışa aktarılmış GLB
+    //   'mmd/model.pmx'    → MMD modeli (PNG'ler ve SPAs/TN klasörleriyle aynı klasörde)
+    // null bırakırsan kutu gösterilir
+    const MODEL_YOLU = 'mmd/model.pmx';
+
+    // =============================================================
+    // 1) 3D SAHNE
+    // =============================================================
+
+    const sahne = new THREE.Scene();
+
+    const kamera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+    // Kamera tam karşıdan ve biraz yukarıdan bakıyor:
+    // ekranın sağı = senin sağın, ekranın derini = önündeki masa
+    kamera.position.set(0, 2.5, 4.5);
+    kamera.lookAt(0, 0, 0);
+
+    const cizici = new THREE.WebGLRenderer({ antialias: true });
+    cizici.setSize(innerWidth, innerHeight);
+    cizici.setPixelRatio(devicePixelRatio);
+    document.body.appendChild(cizici.domElement);
+
+    // Işıklar
+    sahne.add(new THREE.AmbientLight(0xffffff, 0.6));
+    const gunes = new THREE.DirectionalLight(0xffffff, 1.2);
+    gunes.position.set(5, 10, 7);
+    sahne.add(gunes);
+
+    // Zemin ızgarası (referans için)
+    const izgara = new THREE.GridHelper(10, 20, 0x555555, 0x333333);
+    izgara.position.y = -1;
+    sahne.add(izgara);
+
+    // Döndürülecek her şey bu grubun içinde
+    const govde = new THREE.Group();
+    sahne.add(govde);
+
+    // Dönüş sırası: önce yaw'ın, sonra pitch'in, sonra roll'un ekseni
+    // (eşleme değişse de doğru sıra kendiliğinden kurulur)
+    function eksenBul(aciAdi) {
+      for (const [eksen, ayar] of Object.entries(ESLEME)) {
+        if (ayar.aci === aciAdi) return eksen.slice(-1);   // 'ekranX' → 'X'
+      }
+    }
+    govde.rotation.order = eksenBul('yaw') + eksenBul('pitch') + eksenBul('roll');
+
+    // Varsayılan: sensör modülüne benzeyen yassı bir kutu
+    // (her yüz farklı renk, böylece yönü anlaşılır)
+    function kutuOlustur() {
+      const renkler = [0xe74c3c, 0xc0392b,   // +X / -X  (kırmızı)
+                       0x8e44ad, 0x5b2c6f,   // +Y / -Y  (mor: üst / alt)
+                       0x3498db, 0x21618c];  // +Z / -Z  (mavi)
+      const malzemeler = renkler.map(r => new THREE.MeshStandardMaterial({ color: r }));
+      const kutu = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.2, 2.0), malzemeler);
+      govde.add(kutu);
+      govde.add(new THREE.AxesHelper(1.5));   // kırmızı=X, yeşil=Y, mavi=Z
+    }
+
+    // Model ne kadar büyük olursa olsun ortala ve ekrana sığdır
+    const MODEL_BOYUT = 2.5;                   // en uzun kenarı bu kadar olsun
+    const MODEL_DONUS = { x: 0, y: 0, z: 0 };  // başlangıç yönü düzeltmesi (derece)
+
+    // MMD'den gelen modellerde ışık/saydamlık sorunlarını gider:
+    // her malzemeyi dokusunu koruyarak düz (çizgi film tarzı) malzemeye çevir
+    const DUZ_MALZEME = true;
+
+    function malzemeleriDuzelt(model) {
+      model.traverse(nesne => {
+        if (!nesne.isMesh) return;
+        const eskiler = Array.isArray(nesne.material) ? nesne.material : [nesne.material];
+        const yeniler = eskiler.map(eski => {
+          const yeni = DUZ_MALZEME
+            ? new THREE.MeshBasicMaterial({ map: eski.map || null, color: eski.color })
+            : eski;
+          yeni.side      = THREE.DoubleSide;   // ince parçalar (etek, saç) arkadan da görünsün
+          yeni.alphaTest = 0.5;                // dokunun saydam kısımlarını kes
+          yeni.transparent = false;
+          return yeni;
+        });
+        nesne.material = Array.isArray(nesne.material) ? yeniler : yeniler[0];
+      });
+    }
+
+    function modeliHazirla(model, malzemeDuzelt = true) {
+      if (malzemeDuzelt) malzemeleriDuzelt(model);
+      model.rotation.set(MODEL_DONUS.x * RAD, MODEL_DONUS.y * RAD, MODEL_DONUS.z * RAD);
+      model.updateMatrixWorld(true);
+
+      const kutu   = new THREE.Box3().setFromObject(model);
+      const boyut  = kutu.getSize(new THREE.Vector3());
+      const merkez = kutu.getCenter(new THREE.Vector3());
+
+      const olcek = MODEL_BOYUT / Math.max(boyut.x, boyut.y, boyut.z);
+      model.scale.setScalar(olcek);
+      model.position.copy(merkez).multiplyScalar(-olcek);   // dönme noktası = modelin ortası
+
+      govde.add(model);
+    }
+
+    function yuklemeHatasi(hata) {
+      console.error('Model yüklenemedi: ' + (hata && hata.message ? hata.message : String(hata)));
+      kutuOlustur();
+    }
+
+    if (MODEL_YOLU && MODEL_YOLU.toLowerCase().endsWith('.pmx')) {
+      // MMD modelini doğrudan yükle: dokular, toon ve sphere efektleri MMD'deki gibi
+      new MMDLoader().load(
+        MODEL_YOLU,
+        mesh => modeliHazirla(mesh, false),   // MMD malzemeleri zaten doğru, dokunma
+        undefined,
+        yuklemeHatasi
+      );
+    } else if (MODEL_YOLU) {
+      new GLTFLoader().load(
+        MODEL_YOLU,
+        gltf => modeliHazirla(gltf.scene),
+        undefined,
+        yuklemeHatasi
+      );
+    } else {
+      kutuOlustur();
+    }
+
+    // Pencere boyutu değişince sahneyi uydur
+    addEventListener('resize', () => {
+      kamera.aspect = innerWidth / innerHeight;
+      kamera.updateProjectionMatrix();
+      cizici.setSize(innerWidth, innerHeight);
+    });
+
+    // =============================================================
+    // 2) ESP32'DEN GELEN AÇILAR
+    // =============================================================
+
+    let roll = 0, pitch = 0, yaw = 0;   // derece
+    const RAD = Math.PI / 180;
+
+    const acilarYazi = document.getElementById('acilar');
+
+    function veriGeldi(olay) {
+      // 12 bayt = 3 float. 'true' = little-endian (ESP32'nin bayt sırası)
+      const v = olay.target.value;   // DataView
+      roll  = v.getFloat32(0, true);
+      pitch = v.getFloat32(4, true);
+      yaw   = v.getFloat32(8, true);
+
+      acilarYazi.textContent =
+        `Roll:  ${roll.toFixed(1)}\n` +
+        `Pitch: ${pitch.toFixed(1)}\n` +
+        `Yaw:   ${yaw.toFixed(1)}`;
+    }
+
+    // =============================================================
+    // 3) WEB BLUETOOTH BAĞLANTISI
+    // =============================================================
+
+    const baglanBtn = document.getElementById('baglanBtn');
+    const durumYazi = document.getElementById('durum');
+    let cihaz = null;
+
+    async function baglan() {
+      if (!navigator.bluetooth) {
+        durumYazi.textContent = 'Bu tarayıcı Web Bluetooth desteklemiyor (Chrome/Edge kullan)';
+        return;
+      }
+      try {
+        durumYazi.textContent = 'Cihaz seçiliyor...';
+
+        // Sadece bizim servisi yayınlayan cihazları listele
+        cihaz = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [SERVIS_UUID] }]
+        });
+        cihaz.addEventListener('gattserverdisconnected', koptu);
+
+        durumYazi.textContent = 'Bağlanılıyor...';
+        const sunucu        = await cihaz.gatt.connect();
+        const servis        = await sunucu.getPrimaryService(SERVIS_UUID);
+        const karakteristik = await servis.getCharacteristic(KARAKTERISTIK_UUID);
+
+        karakteristik.addEventListener('characteristicvaluechanged', veriGeldi);
+        await karakteristik.startNotifications();   // nRF Connect'teki üç ok
+
+        durumYazi.textContent = `Bağlı: ${cihaz.name}`;
+        baglanBtn.textContent = 'Bağlantıyı kes';
+      } catch (hata) {
+        console.error(hata);
+        durumYazi.textContent = 'Hata: ' + hata.message;
+      }
+    }
+
+    function koptu() {
+      durumYazi.textContent = 'Bağlantı koptu';
+      baglanBtn.textContent = 'Bağlan';
+    }
+
+    baglanBtn.addEventListener('click', () => {
+      if (cihaz && cihaz.gatt.connected) {
+        cihaz.gatt.disconnect();
+      } else {
+        baglan();
+      }
+    });
+
+    // =============================================================
+    // 4) ÇİZİM DÖNGÜSÜ (saniyede ~60 kez)
+    // =============================================================
+    //
+    // Eksen eşlemesi en üstteki ESLEME tablosundan geliyor.
+
+    function aciDegeri(ayar) {
+      const degerler = { roll, pitch, yaw };
+      return ayar.isaret * degerler[ayar.aci] * RAD;
+    }
+
+    function ciz() {
+      requestAnimationFrame(ciz);
+      govde.rotation.x = aciDegeri(ESLEME.ekranX);
+      govde.rotation.y = aciDegeri(ESLEME.ekranY);
+      govde.rotation.z = aciDegeri(ESLEME.ekranZ);
+      cizici.render(sahne, kamera);
+    }
+    ciz();
+  </script>
+</body>
+</html>
